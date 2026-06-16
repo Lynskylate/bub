@@ -7,7 +7,7 @@ import inspect
 import re
 import shlex
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection, Coroutine, Iterable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection, Coroutine, Iterable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -27,11 +27,12 @@ from any_llm.types.completion import (
     ParsedChatCompletion,
 )
 from loguru import logger
-from pydantic import TypeAdapter, ValidationError
+from pydantic import BaseModel, TypeAdapter, ValidationError
 
 from bub.builtin.settings import ModelCandidate, load_settings
 from bub.builtin.store import ForkTapeStore
 from bub.builtin.tape import TapeService
+from bub.builtin.telemetry import AgentTelemetry
 from bub.framework import BubFramework
 from bub.runtime import AsyncStreamEvents, BubError, ErrorKind, StreamEvent, StreamState
 from bub.skills import discover_skills, render_skills_prompt
@@ -40,6 +41,7 @@ from bub.tools import (
     REGISTRY,
     Tool,
     ToolContext,
+    ToolExecution,
     ToolExecutor,
 )
 from bub.types import State
@@ -63,14 +65,21 @@ class Agent:
         self.framework = framework
 
     @cached_property
-    def tapes(self) -> TapeService:
-        import bub
-
+    def tape_store(self) -> ForkTapeStore:
         tape_store = self.framework.get_tape_store()
         if tape_store is None:
             tape_store = InMemoryTapeStore()
-        tape_store = ForkTapeStore(tape_store)
-        return TapeService(bub.home / "tapes", tape_store, self.framework.build_tape_context())
+        return ForkTapeStore(tape_store)
+
+    @cached_property
+    def tapes(self) -> TapeService:
+        import bub
+
+        return TapeService(bub.home / "tapes", self.tape_store, self.framework.build_tape_context())
+
+    @cached_property
+    def telemetry(self) -> AgentTelemetry:
+        return AgentTelemetry(self.tape_store)
 
     @staticmethod
     def _events_from_iterable(iterable: Iterable) -> AsyncStreamEvents:
@@ -115,6 +124,9 @@ class Agent:
         stack = AsyncExitStack()
         # The fork_tape context manager must not be exited until the last chunk of the stream is consumed.
         await stack.enter_async_context(self.tapes.fork_tape(tape.name, merge_back=merge_back))
+        stack.enter_context(
+            self.telemetry.agent_run(tape.name, model=model or self.settings.model, session_id=session_id)
+        )
         await self.tapes.ensure_bootstrap_anchor(tape.name)
         if isinstance(prompt, str) and prompt.strip().startswith(","):
             result = await self._run_command(tape=tape, line=prompt.strip())
@@ -170,7 +182,7 @@ class Agent:
                 "output": output_text,
                 "date": datetime.now(UTC).isoformat(),
             }
-            await self.tapes.append_event(tape.name, "command", event_payload)
+            self.telemetry.record(tape.name, "command", event_payload)
 
     async def _agent_loop(
         self,
@@ -183,7 +195,7 @@ class Agent:
     ) -> AsyncStreamEvents:
         next_prompt: str | list[dict] = prompt
         display_model = model or self.settings.model
-        await self.tapes.append_event(
+        self.telemetry.record(
             tape.name,
             "loop.start",
             {
@@ -220,7 +232,7 @@ class Agent:
             start = time.monotonic()
             should_continue = False
             logger.info("loop.step step={} tape={} model={}", step, tape.name, display_model)
-            await self.tapes.append_event(tape.name, "loop.step.start", {"step": step, "prompt": next_prompt})
+            self.telemetry.record(tape.name, "loop.step.start", {"step": step, "prompt": next_prompt})
             try:
                 output = await self._run_once(
                     tape=tape,
@@ -233,7 +245,7 @@ class Agent:
                     yield event
                     if event.kind == "error":
                         elapsed_ms = int((time.monotonic() - start) * 1000)
-                        await self.tapes.append_event(
+                        self.telemetry.record(
                             tape.name,
                             "loop.step",
                             {
@@ -261,7 +273,7 @@ class Agent:
                         name="auto_handoff/context_overflow",
                         state={"reason": "context_length_exceeded", "error": error_message},
                     )
-                    await self.tapes.append_event(
+                    self.telemetry.record(
                         tape.name,
                         "loop.step",
                         {
@@ -275,7 +287,7 @@ class Agent:
                     next_prompt = prompt
                     continue
 
-                await self.tapes.append_event(
+                self.telemetry.record(
                     tape.name,
                     "loop.step",
                     {
@@ -292,7 +304,7 @@ class Agent:
             state.usage = output.usage
             elapsed_ms = int((time.monotonic() - start) * 1000)
             if not should_continue:
-                await self.tapes.append_event(
+                self.telemetry.record(
                     tape.name,
                     "loop.step",
                     {
@@ -305,7 +317,7 @@ class Agent:
                 return
 
             next_prompt = self._continue_prompt(tape)
-            await self.tapes.append_event(
+            self.telemetry.record(
                 tape.name,
                 "loop.step",
                 {
@@ -378,15 +390,12 @@ class Agent:
             try:
                 messages = await self.tapes.read_messages(tape)
             except BubError as exc:
-                await self.tapes.record_chat(
-                    tape=tape.name,
+                self.telemetry.error(tape.name, exc, run_id=run_id)
+                self.telemetry.record(
+                    tape.name,
+                    "run",
+                    {"status": "error", "model": model or self.settings.model},
                     run_id=run_id,
-                    system_prompt=system_prompt,
-                    context_error=exc,
-                    new_messages=[],
-                    response_text=None,
-                    error=exc,
-                    model=model or self.settings.model,
                 )
                 raise
             if system_prompt:
@@ -399,67 +408,126 @@ class Agent:
             text_parts: list[str] = []
             tool_calls = _ToolCallAccumulator()
             response: ChatCompletion | ParsedChatCompletion[Any] | None = None
-            async with asyncio.timeout(self.settings.model_timeout_seconds):
-                completion = await self._completion_response(
-                    model=model or self.settings.model,
-                    messages=messages,
-                    tools=model_tools_for_call,
-                )
-                if isinstance(completion, ChatCompletion):
-                    response = completion
-                async for event in _completion_events(completion, state, text_parts, tool_calls):
-                    yield event
+            active_model = model or self.settings.model
+            with self.telemetry.model_request(
+                tape.name,
+                run_id=run_id,
+                model=active_model,
+                system_prompt=system_prompt,
+            ) as model_span:
+                if system_prompt:
+                    self.telemetry.record(tape.name, "system", {"content": system_prompt}, run_id=run_id)
+                self.telemetry.record(tape.name, "message", prompt_message, run_id=run_id)
+                async with asyncio.timeout(self.settings.model_timeout_seconds):
+                    completion = await self._completion_response(
+                        model=active_model,
+                        messages=messages,
+                        tools=model_tools_for_call,
+                    )
+                    if isinstance(completion, ChatCompletion):
+                        response = completion
+                    async for event in _completion_events(completion, state, text_parts, tool_calls):
+                        yield event
 
-            assistant_message = response.choices[0].message if response is not None else None
-            text = (
-                assistant_message.content
-                if assistant_message and assistant_message.content is not None
-                else "".join(text_parts)
-            )
-            native_tool_calls = tool_calls.as_native()
+                assistant_message = response.choices[0].message if response is not None else None
+                text = (
+                    assistant_message.content
+                    if assistant_message and assistant_message.content is not None
+                    else "".join(text_parts)
+                )
+                native_tool_calls = tool_calls.as_native()
+                serialized_tool_calls = [tool_call.model_dump(exclude_none=True) for tool_call in native_tool_calls]
+                if native_tool_calls:
+                    self.telemetry.finish_model_request(
+                        model_span,
+                        response_model=active_model,
+                    )
+                    self.telemetry.record(tape.name, "tool_call", {"calls": serialized_tool_calls}, run_id=run_id)
+                else:
+                    self.telemetry.finish_model_request(
+                        model_span,
+                        response_model=active_model,
+                    )
+                    self.telemetry.record(
+                        tape.name,
+                        "message",
+                        {"role": "assistant", "content": text},
+                        run_id=run_id,
+                    )
+                self.telemetry.record(
+                    tape.name,
+                    "run",
+                    {"status": "ok", "model": active_model, **({"usage": state.usage} if state.usage else {})},
+                    run_id=run_id,
+                )
+
             if native_tool_calls:
                 tool_map = {tool_item.name: tool_item for tool_item in model_tools_for_call}
-                serialized_tool_calls = [tool_call.model_dump(exclude_none=True) for tool_call in native_tool_calls]
                 tool_invocations = [
                     _tool_invocation_from_native(tool_call, tool_map) for tool_call in native_tool_calls
                 ]
                 yield StreamEvent("tool_call", {"tool_calls": serialized_tool_calls})
                 context = ToolContext(tape=tape.name, run_id=run_id, state=tape.context.state)
-                execution = await ToolExecutor().execute_async(
-                    tool_invocations,
-                    context=context,
-                )
-                await self.tapes.record_chat(
+                execution = await self._execute_tools_with_telemetry(
                     tape=tape.name,
                     run_id=run_id,
-                    system_prompt=system_prompt,
-                    new_messages=[prompt_message],
-                    response_text=None,
+                    invocations=tool_invocations,
                     tool_calls=serialized_tool_calls,
-                    tool_results=execution.tool_results,
-                    response=response,
-                    model=model or self.settings.model,
-                    usage=state.usage,
+                    context=context,
                 )
-                yield StreamEvent("tool_result", {"tool_results": execution.tool_results})
+                yield StreamEvent("tool_result", {"results": execution.tool_results})
                 yield StreamEvent(
-                    "final", {"ok": True, "tool_calls": serialized_tool_calls, "tool_results": execution.tool_results}
+                    "final",
+                    {
+                        "ok": True,
+                        "tool_calls": serialized_tool_calls,
+                        "tool_results": execution.tool_results,
+                    },
                 )
                 return
 
-            await self.tapes.record_chat(
-                tape=tape.name,
-                run_id=run_id,
-                system_prompt=system_prompt,
-                new_messages=[prompt_message],
-                response_text=text,
-                response=response,
-                model=model or self.settings.model,
-                usage=state.usage,
-            )
             yield StreamEvent("final", {"ok": True, "text": text})
 
         return AsyncStreamEvents(iterator(), state=state)
+
+    async def _execute_tools_with_telemetry(
+        self,
+        *,
+        tape: str,
+        run_id: str,
+        invocations: Sequence[tuple[Tool, dict[str, Any]]],
+        tool_calls: list[dict[str, Any]],
+        context: ToolContext,
+    ) -> ToolExecution:
+        executor = ToolExecutor()
+        results: list[Any] = []
+        error: BubError | None = None
+        for invocation, call in zip(invocations, tool_calls, strict=True):
+            tool_obj, _arguments = invocation
+            call_id = call.get("id")
+            with self.telemetry.tool_call(
+                tape,
+                run_id=run_id,
+                tool_name=tool_obj.name,
+                call_id=call_id if isinstance(call_id, str) else None,
+            ):
+                try:
+                    result = await executor.execute_one_async(invocation, context=context)
+                except BubError as exc:
+                    error = exc
+                    result = exc.as_dict()
+                self.telemetry.record(
+                    tape,
+                    "tool_result",
+                    {
+                        "result": result,
+                        "tool_call_id": call_id,
+                        "name": tool_obj.name,
+                    },
+                    run_id=run_id,
+                )
+                results.append(result)
+        return ToolExecution(tool_results=results, error=error)
 
     def _build_llm(self, candidate: ModelCandidate) -> AnyLLM:
         return AnyLLM.create(
@@ -590,7 +658,7 @@ async def _completion_events(
     tool_calls: _ToolCallAccumulator,
 ) -> AsyncGenerator[StreamEvent, None]:
     if isinstance(completion, ChatCompletion):
-        if usage := TapeService._extract_usage(completion):
+        if usage := _extract_usage(completion):
             state.usage = usage
         message = completion.choices[0].message
         for event in _completion_message_events(message, text_parts, tool_calls):
@@ -621,7 +689,7 @@ async def _completion_chunk_events(
     text_parts: list[str],
     tool_calls: _ToolCallAccumulator,
 ) -> AsyncGenerator[StreamEvent, None]:
-    if usage := TapeService._extract_usage(chunk):
+    if usage := _extract_usage(chunk):
         state.usage = usage
     for choice in chunk.choices:
         delta = choice.delta
@@ -637,6 +705,18 @@ async def _completion_chunk_events(
 def _reasoning_text(reasoning: object) -> str:
     content = getattr(reasoning, "content", reasoning)
     return "" if content is None else str(content)
+
+
+def _extract_usage(response: object) -> dict[str, Any] | None:
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return None
+    if isinstance(usage, dict):
+        return usage
+    if isinstance(usage, BaseModel):
+        payload = usage.model_dump(exclude_none=True)
+        return payload if isinstance(payload, dict) else None
+    return None
 
 
 @dataclass(frozen=True)

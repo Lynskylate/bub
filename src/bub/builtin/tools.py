@@ -135,9 +135,9 @@ class SearchInput(BaseModel):
     limit: int = Field(20, description="Maximum number of search results to return.")
     start: str | None = Field(None, description="Optional start date to filter entries (ISO format).")
     end: str | None = Field(None, description="Optional end date to filter entries (ISO format).")
-    kinds: list[str] = Field(
-        default=["message", "tool_result"],
-        description="Optional list of entry kinds to filter search results. Can include 'event', 'anchor', 'system', 'message', 'tool_call', 'tool_result', 'error'.",
+    names: list[str] = Field(
+        default=["message", "tool_call", "tool_result", "anchor", "run", "error"],
+        description="Optional list of entry names to filter search results.",
     )
 
 
@@ -288,14 +288,14 @@ async def tape_info(context: ToolContext) -> str:
 async def tape_search(param: SearchInput, *, context: ToolContext) -> str:
     """Search for entries in the current tape that match the query. Returns a list of matching entries."""
     agent = _get_agent(context)
-    query = agent.tapes.query(context.tape or "").query(param.query).kinds(*param.kinds).limit(param.limit)
+    query = agent.tapes.query(context.tape or "").query(param.query).names(*param.names).limit(param.limit)
     if param.start or param.end:
         query = query.between_dates(param.start or "", param.end or "")
 
     entries = await agent.tapes.search(query)
     lines: list[str] = []
     for entry in entries:
-        entry_str = json.dumps({"date": entry.date, "content": entry.payload})
+        entry_str = json.dumps({"date": entry.date, "name": entry.name, "attributes": entry.attributes})
         if "[tape.search]" in entry_str:
             continue
         lines.append(entry_str)

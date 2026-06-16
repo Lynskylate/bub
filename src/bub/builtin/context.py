@@ -18,9 +18,10 @@ def default_tape_context() -> TapeContext:
 def _select_messages(entries: Iterable[TapeEntry], _context: TapeContext) -> list[dict[str, Any]]:
     messages: list[dict[str, Any]] = []
     pending_calls: list[dict[str, Any]] = []
+    selected_entries = _entries_after_last_anchor(list(entries))
 
-    for entry in entries:
-        match entry.kind:
+    for entry in selected_entries:
+        match entry.name:
             case "anchor":
                 _append_anchor_entry(messages, entry)
             case "message":
@@ -33,20 +34,25 @@ def _select_messages(entries: Iterable[TapeEntry], _context: TapeContext) -> lis
     return messages
 
 
+def _entries_after_last_anchor(entries: list[TapeEntry]) -> list[TapeEntry]:
+    for index in range(len(entries) - 1, -1, -1):
+        entry = entries[index]
+        if entry.name == "anchor":
+            return entries[index + 1 :]
+    return entries
+
+
 def _append_anchor_entry(messages: list[dict[str, Any]], entry: TapeEntry) -> None:
-    payload = entry.payload
-    content = f"[Anchor created: {payload.get('name')}]: {json.dumps(payload.get('state'), ensure_ascii=False)}"
+    content = f"[Anchor created: {entry.attributes.get('name')}]: {json.dumps(entry.attributes.get('state'), ensure_ascii=False)}"
     messages.append({"role": "assistant", "content": content})
 
 
 def _append_message_entry(messages: list[dict[str, Any]], entry: TapeEntry) -> None:
-    payload = entry.payload
-    if isinstance(payload, dict):
-        messages.append(dict(payload))
+    messages.append(dict(entry.attributes))
 
 
 def _append_tool_call_entry(messages: list[dict[str, Any]], entry: TapeEntry) -> list[dict[str, Any]]:
-    calls = _normalize_tool_calls(entry.payload.get("calls"))
+    calls: list[dict[str, Any]] = entry.attributes["calls"]
     if calls:
         messages.append({"role": "assistant", "content": "", "tool_calls": calls})
     return calls
@@ -57,11 +63,23 @@ def _append_tool_result_entry(
     pending_calls: list[dict[str, Any]],
     entry: TapeEntry,
 ) -> None:
-    results = entry.payload.get("results")
-    if not isinstance(results, list):
+    data = entry.attributes
+    if "result" in data:
+        messages.append(_build_direct_tool_result_message(data))
         return
-    for index, result in enumerate(results):
+    for index, result in enumerate(data["results"]):
         messages.append(_build_tool_result_message(result, pending_calls, index))
+
+
+def _build_direct_tool_result_message(data: dict[str, Any]) -> dict[str, Any]:
+    message: dict[str, Any] = {"role": "tool", "content": _render_tool_result(data.get("result"))}
+    call_id = data.get("tool_call_id")
+    if call_id:
+        message["tool_call_id"] = call_id
+    name = data.get("name")
+    if name:
+        message["name"] = name
+    return message
 
 
 def _build_tool_result_message(
@@ -75,25 +93,13 @@ def _build_tool_result_message(
 
     call = pending_calls[index]
     call_id = call.get("id")
-    if isinstance(call_id, str) and call_id:
+    if call_id:
         message["tool_call_id"] = call_id
 
-    function = call.get("function")
-    if isinstance(function, dict):
-        name = function.get("name")
-        if isinstance(name, str) and name:
-            message["name"] = name
+    name = call["function"]["name"]
+    if name:
+        message["name"] = name
     return message
-
-
-def _normalize_tool_calls(value: object) -> list[dict[str, Any]]:
-    if not isinstance(value, list):
-        return []
-    calls: list[dict[str, Any]] = []
-    for item in value:
-        if isinstance(item, dict):
-            calls.append(dict(item))
-    return calls
 
 
 def _render_tool_result(result: object) -> str:

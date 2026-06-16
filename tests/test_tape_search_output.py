@@ -12,7 +12,8 @@ from bub.tools import ToolContext
 @dataclass(frozen=True)
 class _FakeEntry:
     date: str
-    payload: object
+    name: str
+    attributes: object
 
 
 class _FakeTapes:
@@ -30,7 +31,7 @@ class _FakeQuery:
     def query(self, _value: str) -> _FakeQuery:
         return self
 
-    def kinds(self, *_kinds: str) -> _FakeQuery:
+    def names(self, *_names: str) -> _FakeQuery:
         return self
 
     def limit(self, _value: int) -> _FakeQuery:
@@ -48,8 +49,8 @@ class _FakeAgent:
 @pytest.mark.asyncio
 async def test_tape_search_reports_shown_matches_and_filtered_count(monkeypatch) -> None:
     entries = [
-        _FakeEntry(date="2026-01-01T00:00:00Z", payload={"content": "ok"}),
-        _FakeEntry(date="2026-01-01T00:00:01Z", payload={"content": "[tape.search]: 1 matches"}),
+        _FakeEntry(date="2026-01-01T00:00:00Z", name="message", attributes={"content": "ok"}),
+        _FakeEntry(date="2026-01-01T00:00:01Z", name="message", attributes={"content": "[tape.search]: 1 matches"}),
     ]
     monkeypatch.setattr(builtin_tools, "_get_agent", lambda _context: _FakeAgent(entries))
 
@@ -61,8 +62,8 @@ async def test_tape_search_reports_shown_matches_and_filtered_count(monkeypatch)
 @pytest.mark.asyncio
 async def test_tape_search_reports_zero_filtered_explicitly(monkeypatch) -> None:
     entries = [
-        _FakeEntry(date="2026-01-01T00:00:00Z", payload={"content": "a"}),
-        _FakeEntry(date="2026-01-01T00:00:01Z", payload={"content": "b"}),
+        _FakeEntry(date="2026-01-01T00:00:00Z", name="message", attributes={"content": "a"}),
+        _FakeEntry(date="2026-01-01T00:00:01Z", name="message", attributes={"content": "b"}),
     ]
     monkeypatch.setattr(builtin_tools, "_get_agent", lambda _context: _FakeAgent(entries))
 

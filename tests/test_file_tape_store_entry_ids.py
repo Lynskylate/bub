@@ -12,11 +12,11 @@ async def test_file_tape_store_assigns_monotonic_ids_when_merging_forked_entries
     store = ForkTapeStore(parent)
 
     async with store.fork("tape", merge_back=True):
-        await store.append("tape", TapeEntry.event(name="first", data={"n": 1}))
+        await store.append("tape", TapeEntry(id=0, name="first", attributes={"n": 1}))
 
     async with store.fork("tape", merge_back=True):
-        await store.append("tape", TapeEntry.event(name="second", data={"n": 2}))
+        await store.append("tape", TapeEntry(id=0, name="second", attributes={"n": 2}))
 
     entries = parent.read("tape") or []
     assert [entry.id for entry in entries] == [1, 2]
-    assert [entry.payload.get("name") for entry in entries] == ["first", "second"]
+    assert [entry.name for entry in entries] == ["first", "second"]

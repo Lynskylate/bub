@@ -8,10 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel
-
 from bub.builtin.store import ForkTapeStore
-from bub.runtime import BubError
 from bub.tape import AsyncTapeStore, Tape, TapeContext, TapeEntry, TapeQuery, build_messages
 
 
@@ -46,50 +43,37 @@ class TapeService:
 
     async def info(self, tape_name: str) -> TapeInfo:
         entries = list(await self._store.fetch_all(self.query(tape_name)))
-        anchors = [(i, entry) for i, entry in enumerate(entries) if entry.kind == "anchor"]
+        anchors = [(i, entry) for i, entry in enumerate(entries) if entry.name == "anchor"]
         if anchors:
-            last_anchor = anchors[-1][1].payload.get("name")
+            last_anchor = anchors[-1][1].attributes.get("name")
             entries_since_last_anchor = len(entries) - anchors[-1][0] - 1
         else:
             last_anchor = None
             entries_since_last_anchor = len(entries)
-        last_token_usage: int | None = None
-        for entry in reversed(entries):
-            if entry.kind == "event" and entry.payload.get("name") == "run":
-                with contextlib.suppress(AttributeError):
-                    token_usage = entry.payload.get("data", {}).get("usage", {}).get("total_tokens")
-                    if token_usage and isinstance(token_usage, int):
-                        last_token_usage = token_usage
-                        break
         return TapeInfo(
             name=tape_name,
             entries=len(entries),
             anchors=len(anchors),
             last_anchor=str(last_anchor) if last_anchor else None,
             entries_since_last_anchor=entries_since_last_anchor,
-            last_token_usage=last_token_usage,
+            last_token_usage=_last_token_usage(entries),
         )
 
     async def ensure_bootstrap_anchor(self, tape_name: str) -> None:
-        anchors = list(await self._store.fetch_all(self.query(tape_name).kinds("anchor")))
+        anchors = list(await self._store.fetch_all(self.query(tape_name).names("anchor")))
         if not anchors:
             await self.handoff(tape_name, name="session/start", state={"owner": "human"})
 
     async def anchors(self, tape_name: str, limit: int = 20) -> list[AnchorSummary]:
-        entries = list(await self._store.fetch_all(self.query(tape_name).kinds("anchor")))
+        entries = list(await self._store.fetch_all(self.query(tape_name).names("anchor")))
         results: list[AnchorSummary] = []
         for entry in entries[-limit:]:
-            name = str(entry.payload.get("name", "-"))
-            state = entry.payload.get("state")
-            state_dict: dict[str, object] = dict(state) if isinstance(state, dict) else {}
-            results.append(AnchorSummary(name=name, state=state_dict))
+            name = str(entry.attributes.get("name", "-"))
+            results.append(AnchorSummary(name=name, state=dict(entry.attributes["state"])))
         return results
 
     async def search(self, query: TapeQuery[AsyncTapeStore]) -> list[TapeEntry]:
         return list(await self._store.fetch_all(query))
-
-    async def append_event(self, tape_name: str, name: str, payload: dict[str, Any], **meta: Any) -> None:
-        await self._store.append(tape_name, TapeEntry.event(name, payload, **meta))
 
     async def read_messages(self, tape: Tape) -> list[dict[str, Any]]:
         query = tape.context.build_query(self.query(tape.name))
@@ -107,66 +91,12 @@ class TapeService:
         state: dict[str, Any] | None = None,
         **meta: Any,
     ) -> list[TapeEntry]:
-        entry = TapeEntry.anchor(name, state=state, **meta)
-        event = TapeEntry.event("handoff", {"name": name, "state": state or {}}, **meta)
-        await self._store.append(tape_name, entry)
-        await self._store.append(tape_name, event)
-        return [entry, event]
-
-    async def record_chat(  # noqa: C901
-        self,
-        *,
-        tape: str,
-        run_id: str,
-        system_prompt: str | None,
-        new_messages: list[dict[str, Any]],
-        response_text: str | None,
-        context_error: BubError | None = None,
-        tool_calls: list[dict[str, Any]] | None = None,
-        tool_results: list[Any] | None = None,
-        error: BubError | None = None,
-        response: Any | None = None,
-        provider: str | None = None,
-        model: str | None = None,
-        usage: dict[str, Any] | None = None,
-    ) -> None:
-        meta = {"run_id": run_id}
-        if system_prompt:
-            await self._store.append(tape, TapeEntry.system(system_prompt, **meta))
-        if context_error is not None:
-            await self._store.append(tape, TapeEntry.error(context_error, **meta))
-        for message in new_messages:
-            await self._store.append(tape, TapeEntry.message(message, **meta))
-        if tool_calls:
-            await self._store.append(tape, TapeEntry.tool_call(tool_calls, **meta))
-        if tool_results is not None:
-            await self._store.append(tape, TapeEntry.tool_result(tool_results, **meta))
-        if error is not None and error is not context_error:
-            await self._store.append(tape, TapeEntry.error(error, **meta))
-        if response_text is not None:
-            await self._store.append(tape, TapeEntry.message({"role": "assistant", "content": response_text}, **meta))
-
-        data: dict[str, Any] = {"status": "error" if error is not None else "ok"}
-        resolved_usage = usage or self._extract_usage(response)
-        if resolved_usage is not None:
-            data["usage"] = resolved_usage
-        if provider:
-            data["provider"] = provider
-        if model:
-            data["model"] = model
-        await self._store.append(tape, TapeEntry.event("run", data, **meta))
-
-    @staticmethod
-    def _extract_usage(response: object) -> dict[str, Any] | None:
-        usage = getattr(response, "usage", None)
-        if usage is None:
-            return None
-        if isinstance(usage, dict):
-            return usage
-        if isinstance(usage, BaseModel):
-            payload = usage.model_dump(exclude_none=True)
-            return payload if isinstance(payload, dict) else None
-        return None
+        attributes = {"name": name, "state": state or {}, **meta}
+        anchor = TapeEntry(id=0, name="anchor", attributes=attributes)
+        handoff = TapeEntry(id=0, name="handoff", attributes=attributes)
+        await self._store.append(tape_name, anchor)
+        await self._store.append(tape_name, handoff)
+        return [anchor, handoff]
 
     async def _archive(self, tape_name: str) -> Path:
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
@@ -199,3 +129,11 @@ class TapeService:
     async def fork_tape(self, tape_name: str, merge_back: bool = True) -> AsyncGenerator[None, None]:
         async with self._store.fork(tape_name, merge_back=merge_back):
             yield
+
+
+def _last_token_usage(entries: list[TapeEntry]) -> int | None:
+    for entry in reversed(entries):
+        if entry.name == "run" and (usage := entry.attributes.get("usage")):
+            token_usage: dict[str, int] = usage
+            return token_usage["total_tokens"]
+    return None

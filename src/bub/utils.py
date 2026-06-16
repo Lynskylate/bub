@@ -36,4 +36,4 @@ def workspace_from_state(state: State) -> Path:
 def get_entry_text(entry: TapeEntry) -> str:
     import yaml
 
-    return yaml.safe_dump(entry.payload)
+    return yaml.safe_dump({"name": entry.name, "attributes": entry.attributes})

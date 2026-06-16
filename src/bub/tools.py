@@ -134,6 +134,15 @@ class ToolExecutor:
 
         return ToolExecution(tool_results=results, error=error)
 
+    async def execute_one_async(
+        self,
+        invocation: tuple[Tool, dict[str, Any]],
+        *,
+        context: ToolContext | None = None,
+    ) -> Any:
+        tool_obj, tool_args = invocation
+        return await self._handle_tool_response_async(tool_obj, tool_args, context)
+
     def _invoke_tool(
         self,
         *,

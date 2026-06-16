@@ -10,7 +10,6 @@ from any_llm.types.completion import ChatCompletionChunk
 
 from bub.builtin.agent import Agent
 from bub.builtin.settings import AgentSettings
-from bub.runtime import BubError
 from bub.tape import Tape, TapeContext
 from bub.tools import REGISTRY, tool
 
@@ -97,41 +96,6 @@ class _FakeTapeService:
 
     async def read_messages(self, tape: Tape) -> list[dict[str, Any]]:
         return list(self.messages)
-
-    async def append_event(self, tape_name: str, name: str, payload: dict[str, Any], **meta: Any) -> None:
-        self.events.append((tape_name, name, payload))
-
-    async def record_chat(
-        self,
-        *,
-        tape: str,
-        run_id: str,
-        system_prompt: str | None,
-        new_messages: list[dict[str, Any]],
-        response_text: str | None,
-        context_error: BubError | None = None,
-        tool_calls: list[dict[str, Any]] | None = None,
-        tool_results: list[Any] | None = None,
-        error: BubError | None = None,
-        response: Any | None = None,
-        provider: str | None = None,
-        model: str | None = None,
-        usage: dict[str, Any] | None = None,
-    ) -> None:
-        if system_prompt:
-            self.events.append((tape, "system", {"content": system_prompt}))
-        if context_error is not None:
-            self.events.append((tape, "error", context_error.as_dict()))
-        self.messages.extend(new_messages)
-        if tool_calls:
-            self.events.append((tape, "tool_call", {"calls": tool_calls}))
-        if tool_results is not None:
-            self.events.append((tape, "tool_result", {"results": tool_results}))
-        if error is not None and error is not context_error:
-            self.events.append((tape, "error", error.as_dict()))
-        if response_text is not None:
-            self.messages.append({"role": "assistant", "content": response_text})
-        self.events.append((tape, "run", {"run_id": run_id, "model": model, "error": error is not None}))
 
 
 @pytest.mark.asyncio

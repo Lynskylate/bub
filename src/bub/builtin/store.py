@@ -2,13 +2,11 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-import itertools
 import json
 import re
 import threading
 from collections.abc import AsyncGenerator, Iterable
 from dataclasses import asdict, replace
-from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -65,24 +63,15 @@ class ForkTapeStore:
         current_tape_was_reset.set(True)
 
     async def fetch_all(self, query: TapeQuery[AsyncTapeStore]) -> Iterable[TapeEntry]:
-        parent_entries: Iterable[TapeEntry] = []
+        unlimited_query = replace(query, _limit=None)
+        entries: list[TapeEntry] = []
         if not (query.tape == self._fork_tape and self._current_was_reset):
-            try:
-                parent_entries = await self._parent.fetch_all(query)
-            except Exception:
-                parent_entries = []
-        this_entries: list[TapeEntry] = []
+            entries.extend(await self._parent.fetch_all(unlimited_query))
         if isinstance(self._current, InMemoryQueryMixin):
-            for entry in self._current.read(query.tape) or []:
-                if query._kinds and entry.kind not in query._kinds:
-                    continue
-                if entry.kind == "anchor":  # noqa: SIM102
-                    if query._after_last or (query._after_anchor and entry.payload.get("name") == query._after_anchor):
-                        this_entries.clear()
-                        parent_entries = []
-                        continue
-                this_entries.append(entry)
-        return itertools.chain(parent_entries, this_entries)
+            entries.extend(self._current.fetch_all(unlimited_query))
+        if query._limit is not None:
+            entries = entries[: query._limit]
+        return entries
 
     @staticmethod
     def _redact_prompt(prompt: list[dict]) -> Any:
@@ -95,14 +84,17 @@ class ForkTapeStore:
         return new_prompt
 
     @staticmethod
-    def _redact_payload(payload: dict) -> None:
-        if "content" in payload:
-            payload["content"] = ForkTapeStore._redact_prompt(payload["content"])
-        elif "prompt" in payload:
-            payload["prompt"] = ForkTapeStore._redact_prompt(payload["prompt"])
+    def _redact_attributes(attributes: dict) -> None:
+        if "content" in attributes:
+            attributes["content"] = ForkTapeStore._redact_prompt(attributes["content"])
+        elif "prompt" in attributes:
+            attributes["prompt"] = ForkTapeStore._redact_prompt(attributes["prompt"])
 
     async def append(self, tape: str, entry: TapeEntry) -> None:
-        self._redact_payload(entry.payload)
+        self.append_nowait(tape, entry)
+
+    def append_nowait(self, tape: str, entry: TapeEntry) -> None:
+        self._redact_attributes(entry.attributes)
         self._current.append(tape, entry)
 
     @contextlib.asynccontextmanager
@@ -297,38 +289,19 @@ class TapeFile:
                 line = raw_line.strip()
                 if not line:
                     continue
-                try:
-                    payload = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                entry = self.entry_from_payload(payload)
-                if entry is not None:
-                    self._read_entries.append(entry)
+                self._read_entries.append(self.entry_from_payload(json.loads(line)))
             self._read_offset = handle.tell()
 
         return list(self._read_entries)
 
     @staticmethod
-    def entry_from_payload(payload: object) -> TapeEntry | None:
-        if not isinstance(payload, dict):
-            return None
-        entry_id = payload.get("id")
-        kind = payload.get("kind")
-        entry_payload = payload.get("payload")
-        meta = payload.get("meta")
-        if not isinstance(entry_id, int):
-            return None
-        if not isinstance(kind, str):
-            return None
-        if not isinstance(entry_payload, dict):
-            return None
-        if not isinstance(meta, dict):
-            meta = {}
-        if "date" in payload:
-            date = payload["date"]
-        else:
-            date = datetime.fromtimestamp(payload.get("timestamp", 0.0), tz=UTC).isoformat()
-        return TapeEntry(entry_id, kind, dict(entry_payload), dict(meta), date)
+    def entry_from_payload(payload: dict[str, Any]) -> TapeEntry:
+        return TapeEntry(
+            id=payload["id"],
+            name=payload["name"],
+            attributes=dict(payload["attributes"]),
+            date=payload["date"],
+        )
 
     def append(self, entry: TapeEntry) -> None:
         with self._lock:
@@ -336,7 +309,7 @@ class TapeFile:
             self._read_locked()
             with self.path.open("a", encoding="utf-8") as handle:
                 next_id = self._next_id()
-                stored = TapeEntry(next_id, entry.kind, dict(entry.payload), dict(entry.meta), entry.date)
+                stored = TapeEntry(next_id, entry.name, dict(entry.attributes), entry.date)
                 handle.write(json.dumps(asdict(stored), ensure_ascii=False) + "\n")
                 self._read_entries.append(stored)
                 self._read_offset = handle.tell()
